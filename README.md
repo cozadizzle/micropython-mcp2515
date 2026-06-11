@@ -20,8 +20,12 @@ Designed for ESP32 (including ESP32-S2) but should work on any MicroPython port 
 - Automatic bus-off recovery (check_and_recover) that restores the original mode from begin() + re-verifies (not hardcoded to NORMAL)
 - Hardware acceptance filter/mask API: set_acceptance_mask(idx, mask, extended), set_filter(idx, can_id, mask_idx, extended), clear_filters() (default remains promiscuous "receive all" like before)
 - Small and dependency-free
+- `__version__` (top-level in mcp2515) + `mcp2515.constants.VERSION` (0.3.1)  [Version 0.3.1; __version__ and constants.VERSION available]
 - Burst/sequential SPI helpers (_write_registers / _read_registers) + refactored hot paths in send()/recv() for lower latency and fewer MicroPython allocations (see Performance)
 - Fast status commands: READ STATUS (0xA0) and RX STATUS (0xB0) via `read_status()` / `rx_status()` (return int + STAT/RXSTAT bitmasks from constants); integrated into recv()/wait_for_rx()/send()/get_status/print_status for cheaper polling (single-byte cmd + read vs full reg accesses) -- see Performance / Status note and examples/basic.py
+- Direct error counters: `get_tec()`, `get_rec()`, `get_error_counters()` (cheap access to TEC/REC registers)
+- `abort_tx(txbn=None)` to cleanly abort pending transmits (all or specific buffer) using ABTF
+- One-shot mode: `begin(..., one_shot=True)` or `set_one_shot_mode()` (no auto-retry on arbitration loss/error; fully additive, default off)
 
 ## Recent Improvements (High-Priority Items)
 The core high-priority items implemented after initial release (fully integrated, documented, and demonstrated together):
@@ -44,10 +48,9 @@ can = MCP2515(spi, cs, rx_buffer=rx_buf)
 err, msg = can.recv()
 # if ok: msg.data is memoryview into rx_buf (len tells used length); reuse rx_buf for next frames
 ```
-See `mcp2515/__init__.py` (recv + __init__ doc) and `examples/basic.py` (commented demo).
-
-Fast status polling (new): `read_status()` issues READ STATUS (0xA0) returning a byte (TXB n pending via STAT.TXBnREQ, RX pending via STAT.RX0IF etc); `rx_status()` for RX STATUS (0xB0) (RX buffer/filter/RTR/ext via RXSTAT.*). These are single-byte-cmd + 1-byte-read (no addr) -- faster for polling than CANINTF/TXBCTRL reads. Integrated into recv/wait_for_rx (RX check), send (TX free), get_status/print_status (new 'read_status'/'rx_status' dict keys, additive). All prior behavior/debug/IRQ/filters/recovery/ext/RTR/API preserved 100%.
-Usage:
+See `mcp2515/__init__.py` (recv + __init__ doc) and `examples/basic.py` (commented demo). (Optional; fully backward-compatible. Note: supported via __init__ param for lifetime; reduces allocs only for payload data bytes in CANMessage.data; header buf from burst read remains per-frame. Minimal note added for prealloc feature.)
+Fast status polling (new): `read_status()` issues READ STATUS (0xA0) returning a byte (TXB n pending via STAT.TXBnREQ, RX pending via STAT.RX0IF etc); `rx_status()` for RX STATUS (0xB0) (RX buffer/filter/RTR/ext via RXSTAT.*). These are single-byte-cmd + 1-byte-read (no addr) -- faster for polling than CANINTF/TXBCTRL reads. Integrated into recv/wait_for_rx (RX check), send (TX free), get_status/print_status (new 'read_status'/'rx_status' dict keys, additive). All prior behavior/debug/IRQ/filters/recovery/ext/RTR/API preserved 100%. (High Priority Item #1)
+See examples/basic.py for a small runnable demo of the helpers (and manual fast-poll pattern using STAT/RXSTAT masks). Usage:
 ```python
 from mcp2515.constants import STAT, RXSTAT
 s = can.read_status()
@@ -56,7 +59,7 @@ rs = can.rx_status()
 if rs & RXSTAT.RTR: ...
 print(can.get_status()["read_status"])  # or can.print_status()
 ```
-See `examples/basic.py` for live demo and `mcp2515/__init__.py` + constants.py (CMD/STAT/RXSTAT).
+See `examples/basic.py` for live demo and `mcp2515/__init__.py` + constants.py (CMD/STAT/RXSTAT). (Minimal update: fast cmds use burst-friendly single-byte SPI for hot-path efficiency on ESP32.)
 
 ## Installation
 
@@ -139,10 +142,10 @@ with MCP2515(spi, cs) as can:
 `close()` (and thus `__exit__`) performs a reset + sets `MODE.SLEEP` (low-power safe state), clears recovery state. IRQ pin registration and all other behavior is left for object lifetime / re-use. All prior features (use_irq, filters, recovery, ext-ID, RTR, debug, compute_cnf, etc.) are 100% preserved.
 
 ### mip packaging
-`mip install` (see above) is supported via a `mip.json` in the repo root (points to the `mcp2515/` package for proper installation as importable module). Version is "0.3.0" (matches `__version__` and `mcp2515.constants.VERSION`).
+`mip install` (see above) is supported via a `mip.json` in the repo root (points to the `mcp2515/` package for proper installation as importable module). Version is "0.3.1" (matches `__version__` and `mcp2515.constants.VERSION`).
 
 ## Combined Example / Advanced Usage
-To see IRQ (`use_irq=True` + `wait_for_rx`), filters (`set_acceptance_mask` + `set_filter`), recovery (begin with non-`NORMAL` mode e.g. `LOOPBACK` + `check_and_recover`), and `compute_cnf`/expanded bitrates used *together* in one place, refer to the comprehensive "COMBINED ADVANCED EXAMPLE" section at the bottom of `examples/basic.py`.
+To see IRQ (`use_irq=True` + `wait_for_rx`), filters (`set_acceptance_mask` + `set_filter`), recovery (begin with non-`NORMAL` mode e.g. `LOOPBACK` + `check_and_recover`), `compute_cnf`/expanded bitrates, fast status (read_status/rx_status + STAT/RXSTAT), optional pre-allocated rx_buffer (ctor + recv + memoryview), and advanced debug helpers (debug_can_receive + debug_dump_registers with enable) used *together* in one realistic place, refer to the enhanced "COMBINED ADVANCED EXAMPLE" section at the bottom of `examples/basic.py` (now also includes bench/periodic listen sketch, strerror/last_error, filter+send+wait+recv+status+cleanup).
 
 (The very top of `examples/basic.py` remains the original simple send/recv for basic cases + the combined demo at bottom. Dedicated host mock tests live in `examples/test_mock.py`; run with plain `python examples/test_mock.py` (uses importlib+sys.modules mocks for machine etc).)
 
@@ -333,6 +336,10 @@ can.clear_filters()
 - Bus-off recovery forces receive-all (existing behavior); re-apply your filter config after if desired.
 - All other behavior (ext, RTR, debug, IRQ, recover, status, ...) 100% preserved.
 - See `examples/basic.py` and `mcp2515/constants.py` (FILTER, RX, REG for the RXF*/RXM* + EID addrs).
+
+## Development / Testing
+
+Host-side (CI-friendly, no hardware/ESP32 needed): `python examples/test_mock.py` (uses pure-Python mocks for machine/time/micropython; exercises all 10 suites + IRQ/filters/recovery/fast-status/prealloc/debug paths). Also runnable via `python -m` patterns in some envs. Run after any changes; requires clean "ALL MOCK TESTS PASSED".
 
 ## License
 

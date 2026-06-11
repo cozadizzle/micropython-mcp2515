@@ -16,7 +16,7 @@ Covers (at minimum):
 - optional pre-allocated rx_buffer (recv with prealloc buf, copy-in + view, roundtrips, fallbacks for None/too-small, no breakage to any prior recv paths)
 - advanced debug helpers (debug_can_receive / debug_dump_registers as top-level+methods; calls after enable_debug_recv; verify prints + no breakage to normal recv/send/filters/IRQ paths)
 
-Run: python /home/nathan/micropython-mcp2515/examples/test_mock.py
+Run: python /home/nathan/micropython-mcp2515/examples/test_mock.py  (CI-friendly with plain python; or python -m in packaged envs)
 All tests must pass; prints progress + final "ALL MOCK TESTS PASSED".
 
 The examples/basic.py remains the user-facing example (original basic at top + combined demo at bottom);
@@ -119,6 +119,7 @@ class MockSPI:
         elif b and b[0] == 0xB0:  # RX_STATUS for completeness
             self._pending_read_status = True
             self._sim_status = self.regs.get(REG.CANINTF, 0) & 0x03
+        # Mock extended for fast status cmds (0xA0/0xB0) simulation as required for in-memory tests of recv/status/wait/send.
     def read(self, n):
         self.read_calls.append(n)
         if self._pending_read_status:
@@ -145,7 +146,7 @@ for mod in list(sys.modules):
         del sys.modules[mod]
 importlib.import_module("mcp2515")
 from mcp2515 import MCP2515, CANMessage, debug_can_receive, debug_dump_registers
-from mcp2515.constants import ERROR, MODE, compute_cnf, REG, INTF, RXB, RX, TXB, TX, FILTER
+from mcp2515.constants import ERROR, MODE, compute_cnf, REG, INTF, RXB, RX, TXB, TX, FILTER, STAT, RXSTAT
 
 print("[test_mock] mcp2515 imported under mocks successfully.")
 
@@ -407,6 +408,69 @@ def test_debug_helpers():
     assert can.clear_filters() == ERROR.OK
     print("  PASS: debug_helpers (calls succeeded, prints emitted for INTF/EFLG/RXB/regs, normal op preserved)")
 
+
+def test_fast_status_commands():
+    """Dedicated in-memory mock test for fast status commands (READ STATUS 0xA0 / RX STATUS 0xB0).
+    Simulates the single-byte cmd + read1 exactly as in MockSPI (no disk I/O).
+    Verifies public read_status()/rx_status() return ints, correct bit info via STAT/RXSTAT,
+    and integration into recv/send/wait/status paths without breaking std/ext/RTR behavior.
+    """
+    # Defensive asserts (polish round): lock in STAT consts now referenced from hot paths in __init__.py
+    # (replaced remaining bare 0xE0/0x0E magic nums with STAT.OPMOD/STAT.ICOD for micro-opt + maintainability).
+    # Zero risk; tests the values used by begin/get_status/check_and_recover + fast status paths.
+    assert STAT.OPMOD == 0xE0 and STAT.ICOD == 0x0E
+    assert INTF.RX0IF == 0x01 and RX.RXM1 == 0x40  # cross-check other consts used in recv/begin/filter paths
+    can, spi, _, _ = make_basic_setup()
+    # Direct calls (pre-begin would work too but post-begin for realism)
+    s = can.read_status()
+    rs = can.rx_status()
+    assert isinstance(s, int) and isinstance(rs, int)
+    # Initially no pending: low bits 0 for RX, TXB*REQ=0 means free
+    assert (s & (STAT.RX0IF | STAT.RX1IF)) == 0
+    assert (s & STAT.TXB0REQ) == 0  # TXB0 free
+
+    # Simulate RX pending by setting CANINTF (mock translates 0xA0 to this for RXIF bits)
+    spi.regs[REG.CANINTF] = INTF.RX0IF
+    s2 = can.read_status()
+    assert s2 & STAT.RX0IF
+    assert not (s2 & STAT.RX1IF)
+    # rx_status also callable (mock returns low bits; still int, no crash)
+    rs2 = can.rx_status()
+    assert isinstance(rs2, int)
+
+    # Integration: fast status used inside recv for pending check (std frame)
+    preload_rx_frame(spi, can_id=0x123, data=b"\xAA\xBB", extended=False, rtr=False, buf_idx=0)
+    err, rx = can.recv()
+    assert err == ERROR.OK and rx.can_id == 0x123 and not rx.extended and not rx.rtr
+    # After recv, flags cleared by recv (so next read_status reflects)
+    s3 = can.read_status()
+    assert (s3 & (STAT.RX0IF | STAT.RX1IF)) == 0
+
+    # Extended + RTR still work (recv path uses fast status internally)
+    preload_rx_frame(spi, can_id=0x18DAF110, data=b"\x01", extended=True, rtr=False)
+    err, rx = can.recv()
+    assert err == ERROR.OK and rx.extended and rx.can_id == 0x18DAF110
+    preload_rx_frame(spi, can_id=0x7DF, data=b"", extended=False, rtr=True)
+    err, rx = can.recv()
+    assert err == ERROR.OK and rx.rtr and rx.can_id == 0x7DF
+
+    # send uses fast status for TXB free scan (no breakage)
+    assert can.send(CANMessage(can_id=0x55, data=b"\xFF")) == ERROR.OK
+
+    # wait_for_rx path (uses _read_status for poll when no irq)
+    spi.regs[REG.CANINTF] = INTF.RX1IF
+    assert can.wait_for_rx(timeout_ms=10) is True
+
+    # get_status / print_status expose the fast values (additive)
+    st = can.get_status()
+    assert "read_status" in st and "rx_status" in st
+    assert isinstance(st["read_status"], int)
+    # print_status safe (no assert on output)
+    can.print_status()
+
+    print("  PASS: fast_status_commands (public APIs + STAT/RXSTAT masks + recv/send/wait/status integration; std/ext/rtr preserved)")
+
+
 def run_all():
     test_basic_send_recv_std()
     test_send_recv_ext_and_rtr()
@@ -417,7 +481,8 @@ def run_all():
     test_error_paths_and_context()
     test_prealloc_rx_buffer()
     test_debug_helpers()
-    print("[test_mock] ALL MOCK TESTS PASSED (9 suites covering all required high-priority items + context + errors + prealloc rx_buffer + advanced debug helpers)")
+    test_fast_status_commands()
+    print("[test_mock] ALL MOCK TESTS PASSED (10 suites covering all required high-priority items + context + errors + prealloc rx_buffer + advanced debug helpers + fast status cmds)")
 
 if __name__ == "__main__":
     run_all()

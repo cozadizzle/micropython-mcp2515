@@ -1,7 +1,7 @@
 {
     "name": "mcp2515",
-    "version": "0.3.0",
-    "description": "MicroPython driver for MCP2515 CAN controller over SPI. ESP32-focused but portable. Supports send/recv (std+ext 29-bit IDs, RTR), multiple bitrates/crystals (incl. 4MHz cheap modules, 1Mbps), IRQ/use_irq, hardware filters/masks, auto bus-off recovery (original mode), debug hooks, compute_cnf. Small, no deps.",
+    "version": "0.3.1",
+    "description": "MicroPython driver for MCP2515 CAN controller over SPI. ESP32-focused but portable. Supports send/recv (std+ext 29-bit IDs, RTR), multiple bitrates/crystals (incl. 4MHz cheap modules, 1Mbps), IRQ/use_irq, hardware filters/masks, auto bus-off recovery (original mode), debug hooks, compute_cnf, direct error counters (get_tec/get_rec), abort_tx, one-shot mode. Small, no deps.",
     "urls": [
         ["mcp2515/*", "github:cozadizzle/micropython-mcp2515/mcp2515/*"]
     ],

@@ -8,7 +8,7 @@ bitrate tables, filter/mask config (RXF/RXM + EID for ext), etc. RXM=0b11 + BUKT
 The new set_acceptance_mask/set_filter use the FILTER consts (default remains receive-all).
 """
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 from micropython import const
 
@@ -123,6 +123,18 @@ class MODE:
     CONFIG     = const(0x80)
 
 
+# ====================== CANCTRL BITS ======================
+class CANCTRL:
+    """CANCTRL register bits (REG.CANCTRL = 0x0F).
+    REQOP (mode request) bits (7:5) are provided by MODE.* values (written to high bits).
+    OSM (One Shot Mode, bit 3 = 0x08): when set, each transmit is attempted only once
+    (no automatic retry on arbitration loss or bus error). Useful for bench testing,
+    diagnostics, and certain vehicle reverse-engineering where retry behavior must be controlled.
+    Additive only; default (OSM=0) preserves all prior retry behavior exactly.
+    """
+    OSM = const(0x08)  # One Shot Mode
+
+
 # ====================== CANSTAT BITS ======================
 class STAT:
     OPMOD  = const(0xE0)   # Operation mode mask
@@ -153,6 +165,7 @@ class CMD:
     BIT_MODIFY  = const(0x05)
     READ_STATUS = const(0xA0)  # fast status: RXIFs + TXREQs + TXIFs (single-byte cmd + read 1)
     RX_STATUS   = const(0xB0)  # fast RX info: which buf, filter hit, IDE, RTR (single-byte cmd + read 1)
+    # Fast status consts (READ_STATUS 0xA0, RX_STATUS 0xB0) added per High Priority Item #1 for optimized polling.
 
 
 # ====================== BITRATE CONFIGURATIONS ======================

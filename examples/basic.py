@@ -14,7 +14,9 @@ Remove the termination jumper on the MCP2515 board when on a real vehicle.
 """
 from machine import Pin, SPI
 from mcp2515 import MCP2515, CANMessage
+# from mcp2515 import __version__; print("version:", __version__)
 # Version access (example; __version__ also available via from mcp2515 import __version__):
+# from mcp2515 import __version__; print("mcp2515 version:", __version__)  # or from mcp2515.constants import VERSION; print(VERSION)
 # print("mcp2515 version:", __import__("mcp2515").__version__)  # or from mcp2515.constants import VERSION
 
 # SPI setup (matches the main esp32-car-tool project)
@@ -67,10 +69,10 @@ else:
     print("No frame (or error code)", err)
 
 # Optional pre-allocated receive buffer (new high-value feature for reducing heap pressure):
-# Pre-allocate once (e.g. bytearray(8) since max DLC=8), pass to constructor.
-# On recv(), if buffer large enough for the frame's DLC, payload is copied *into* your buffer
-# and rx.data will be a lightweight memoryview slice over it (no fresh bytes alloc per frame).
-# Falls back silently to normal allocation if rx_buffer=None (default) or too small.
+# Pre-allocate once (e.g. bytearray(8) since max DLC=8), pass to MCP2515(..., rx_buffer=...) in constructor (preferred for instance lifetime).
+# On recv(), if buffer large enough for the frame's DLC, payload is copied *into* your buffer at [0:dlc]
+# and rx.data will be a lightweight memoryview(self._rx_buffer)[:dlc] slice over it (avoids per-recv heap alloc for payload bytes).
+# Falls back silently to normal allocation (bytes(data)) if rx_buffer=None (default) or too small (buf untouched).
 # All other behavior (IRQ, filters, recovery, debug, ext, RTR, public API, return values) 100% unchanged.
 # Example (uncomment/adapt for your code; buffer can be reused across many recv calls):
 # rx_buf = bytearray(8)
@@ -82,6 +84,8 @@ else:
 #     # rx.data is memoryview(rx_buf)[:len] ; you can also inspect rx_buf[:len(rx.data)] directly
 #     print("prealloc used for data; len=", len(rx.data))
 # To verify in tests/mocks: the returned .data.obj is your original buffer (in CPy; equiv in MP).
+# Buffer is reused across frames; dlc determines how much is written each time (0 for RTR).
+# Demo: rx_buf = bytearray(8); can = MCP2515(spi, cs, rx_buffer=rx_buf)  # prealloc at ctor for reduced allocs in recv()
 
 # ==================== FAST STATUS COMMANDS (READ STATUS 0xA0, RX STATUS 0xB0) ====================
 # New public helpers using the MCP2515 fast (single-byte-cmd) instructions for low-overhead polling.
@@ -95,9 +99,15 @@ print(f"Fast read_status (0xA0): {hex(s)}  RX0? {bool(s & STAT.RX0IF)}  TXB0 fre
 rs = can.rx_status()
 print(f"Fast rx_status (0xB0): {hex(rs)}  RXB0? {bool(rs & RXSTAT.RXB0)}  RTR? {bool(rs & RXSTAT.RTR)}  ext? {bool(rs & RXSTAT.IDE)}")
 # Also visible in richer get_status() / print_status() under 'read_status'/'rx_status' keys (additive).
+# Demo of fast status for e.g. pre-check pending/TX-free (High Priority Item #1).
 # err, rx = can.recv()  # etc; can still use STAT etc for manual checks pre/post recv.
 # See mcp2515/__init__.py (read_status, rx_status, integrations) + constants (STAT, RXSTAT, CMD).
 # Also exposed via can.get_status()["read_status"] etc.
+# Small demo of fast helpers for polling efficiency (e.g. check RX pending or TX free w/o full CANINTF reads).
+# Example manual fast poll (additive; does not replace recv() which still handles extract/clear/ext/RTR):
+#   if can.read_status() & STAT.RX0IF:
+#       err, msg = can.recv()  # fast status already optimized the check inside recv() too
+# RXSTAT can be used post-rx_status() for RTR/IDE/FILHIT info without full frame read.
 
 # Performance note (burst I/O optimization):
 # The library now uses internal _write_registers() / _read_registers() burst helpers
@@ -189,19 +199,24 @@ print(f"Fast rx_status (0xB0): {hex(rs)}  RXB0? {bool(rs & RXSTAT.RXB0)}  RTR? {
 # - Configures hardware filters/masks (set_acceptance_mask + set_filter) after begin.
 # - Wires optional int_pin + use_irq=True, then uses wait_for_rx() for efficient blocking.
 # - Explicitly exercises check_and_recover() (also called auto inside send/recv).
+# - Weaves in fast status (read_status/rx_status + STAT/RXSTAT), pre-alloc rx_buffer (ctor + recv + memoryview note),
+#   advanced debug (enable_debug_recv + debug_can_receive + debug_dump_registers), strerror/last_error,
+#   status/counter checks, filter+send+wait+recv, and cleanup (close + context sketch).
+# - Includes commented realistic bench/periodic+listen loop for esp32-car-tool vehicle RE / bench testing.
 #
 # On real hardware with INT pin connected (active-low ~INT) + correct xtal:
 #   - IRQ reduces polling CPU when idle.
 #   - Filters drop unwanted frames in silicon.
 #   - Recovery handles bus-off while preserving e.g. LISTENONLY or LOOPBACK.
 #   - Use 4/8/16/20 MHz + rates like 20k/50k/100k/125k/250k/500k/1M where supported.
+#   - Fast status + prealloc for efficient hot paths; debug helpers for bring-up.
 #
 # (Uncomment/adapt the code below for hardware; the demo is shown as a docstring block
 #  so importing/running this example file on-device continues to do only the basic top section.)
 """
 from machine import Pin, SPI
 from mcp2515 import MCP2515, CANMessage, debug_can_receive, debug_dump_registers
-from mcp2515.constants import MODE, compute_cnf, ERROR
+from mcp2515.constants import MODE, compute_cnf, ERROR, STAT, RXSTAT
 
 # Example: validate or compute CNF values (for custom rates or verification)
 # (begin() itself still uses fast table lookup from BITRATE for embedded efficiency)
@@ -215,13 +230,47 @@ spi = SPI(1, baudrate=10_000_000, polarity=0, phase=0,
 cs = Pin(5, Pin.OUT)
 int_pin = Pin(21, Pin.IN, Pin.PULL_UP)  # wire to MCP2515 ~INT
 
+# Optional pre-allocated rx_buffer (for bench/vehicle RE: reduces per-recv heap allocs on ESP32).
+# Pass at construction; on recv() if len>=dlc, payload copied into it and .data is memoryview slice.
+# Fallback to bytes() if omitted/too-small (100% backward compat, no API change).
+rx_buf = bytearray(8)  # prealloc once, reuse across frames; user can read rx_buf[:dlc] directly too
 # Pass use_irq=True (with int_pin) to enable IRQ path + _rx_pending flag + CANINTE setup.
 # Begin with e.g. LOOPBACK (or LISTENONLY) -- NOT the default NORMAL -- to demo recovery preserves it.
-can = MCP2515(spi, cs, int_pin=int_pin, use_irq=True)
+can = MCP2515(spi, cs, int_pin=int_pin, use_irq=True, rx_buffer=rx_buf)
 err = can.begin(bitrate=500000, clock=8000000, mode=MODE.LOOPBACK)
+if err != ERROR.OK:
+    print("begin error:", can.strerror(err), "last_error=", can.last_error)
 assert err == ERROR.OK, "begin failed"
 
-print("MCP2515 ready (LOOPBACK + IRQ + filters ready)")
+print("MCP2515 ready (LOOPBACK + IRQ + filters + prealloc + fast status ready)")
+
+# Fast status (read_status/rx_status) + STAT/RXSTAT usage (newer features for efficient polling in bench/RE).
+# read_status() gives RXIF + TXB*REQ + TXIF in one cheap SPI cmd (0xA0); rx_status for buf/FILHIT/RTR/IDE (0xB0).
+s = can.read_status()
+print(f"Fast read_status (0xA0): {hex(s)}  RX0? {bool(s & STAT.RX0IF)}  TXB0 free? {not (s & STAT.TXB0REQ)}")
+rs = can.rx_status()
+print(f"Fast rx_status (0xB0): {hex(rs)}  RXB0? {bool(rs & RXSTAT.RXB0)}  RTR? {bool(rs & RXSTAT.RTR)}  ext? {bool(rs & RXSTAT.IDE)}")
+# Also in get_status() (additive keys) and print_status(); useful for pre-send TX-free checks or RX peek.
+st = can.get_status()
+print("get_status fast+err counters:", "read_status=", hex(st.get("read_status",0)), "tec=", st.get("tec"), "rec=", st.get("rec"))
+
+# New direct error counter access (additive #1 for bench/RE/diag): get_tec/get_rec or combined.
+# These are cheap dedicated _read_register paths; get_status already includes 'tec'/'rec' (no change).
+# tec = can.get_tec(); rec = can.get_rec(); print("direct:", tec, rec)
+# t, r = can.get_error_counters()
+
+# Abort tx support (additive): use ABTF in TXBnCTRL (as specified) + TXREQ clear. None=all 3, or 0/1/2.
+# Returns ERROR code (use with last_error/strerror if desired). Safe pre/post begin.
+# can.abort_tx()      # abort all
+# can.abort_tx(0)     # abort TXB0 specifically
+
+# One-shot mode (additive, default identical to before): no auto-retry on arb loss/error.
+# Set at begin time (preserved on recovery) or via helpers (use CANCTRL.OSM).
+# Example: err = can.begin(..., one_shot=True)
+# can.set_one_shot_mode(True)
+# ... single-shot sends here ...
+# can.set_normal_tx_mode()  # restore retries (or set_one_shot_mode(False))
+# All integrated with existing _modify etc; no hot path impact.
 
 # Configure filters *after* begin (or re-begin). Default is still receive-all until you call these.
 # Here: exact match on std ID 0x123 using full mask.
@@ -235,15 +284,54 @@ can.set_filter(0, 0x123, mask_idx=0)        # filter 0 uses mask 0
 # will reset+reconfig+restore the LOOPBACK mode (not force NORMAL) + re-enable IRQ if used.
 recovered = can.check_and_recover()
 print("check_and_recover() returned:", recovered)  # False if no bus-off
+# Counter read example (TEC/REC from get_status; available for error monitoring in vehicle RE):
+print("Post-recover TEC/REC counters:", can.get_status()["tec"], can.get_status()["rec"])
+
+# Filter + send + wait + recv + fast status checks + error handling + counter (complete pattern for bench/RE).
+# Send uses fast status internally for TX free scan; recv uses it for RX pending.
+msg = CANMessage(can_id=0x123, data=b'\x01\x02')
+send_err = can.send(msg)
+if send_err != ERROR.OK:
+    print("send error:", can.strerror(send_err), "last=", can.last_error)
+# Post-send fast status check (TXIFs or ABTF abort flag bits available in STAT/TX for advanced users; ABTF=0x40 in TXBnCTRL)
+s_after = can.read_status()
+print("Post-send fast status (TX bits):", hex(s_after), "TX0IF?", bool(s_after & STAT.TX0IF))
+# Counter read (TEC/REC) + status after send (for error monitoring on bench/vehicle)
+print("Post-send TEC/REC:", can.get_status()["tec"], can.get_status()["rec"])
 
 # IRQ-driven receive example: blocks (with 1ms yields) until frame or timeout.
 # The IRQ handler only sets flag; wait_for_rx + recv() do the real work (preserves debug etc).
+# Prealloc note: if frame arrives, rx.data here will be memoryview over the rx_buf we passed at ctor.
 if can.wait_for_rx(timeout_ms=500):
     err, msg = can.recv()
     if err == ERROR.OK:
-        print("RX via IRQ+wait:", hex(msg.can_id), msg.data, "ext=", msg.extended, "rtr=", msg.rtr)
+        print("RX via IRQ+wait+filter+prealloc:", hex(msg.can_id), msg.data, "ext=", msg.extended, "rtr=", msg.rtr)
+        print("  (rx.data is memoryview? ", isinstance(msg.data, memoryview), "; backing buffer reused)")
+    else:
+        print("recv after wait err:", can.strerror(err))
 else:
     print("No RX in wait window (expected in loopback without traffic)")
+
+# Small simulated bench/periodic + listen loop sketch (commented for copy-paste; realistic for esp32-car-tool RE).
+# Uses fast status for cheap non-blocking checks, prealloc, wait/recv, error/strerror, periodic tx, cleanup.
+# (Uncomment/adapt; add real traffic or loopback self-test frames.)
+"""
+# import time
+# can.enable_debug_recv(True)  # for detailed recv poll dumps during bench session
+# for i in range(5):  # periodic bench pattern
+#     tx_err = can.send(CANMessage(can_id=0x100+i, data=bytes([i])))
+#     if tx_err != ERROR.OK: print("tx err", can.strerror(tx_err))
+#     # Fast status poll for RX ready (cheap; complements wait_for_rx)
+#     if can.read_status() & (STAT.RX0IF | STAT.RX1IF):
+#         rerr, rmsg = can.recv()
+#         if rerr == ERROR.OK:
+#             print("bench rx:", rmsg.can_id, rmsg.data)
+#     if can.wait_for_rx(timeout_ms=20):  # or mix
+#         ...
+#     st = can.get_status(); print("counters tec/rec:", st["tec"], st["rec"])
+#     time.sleep_ms(10)
+# can.enable_debug_recv(False)
+"""
 
 # Send still works (with auto-recover + ext/RTR support)
 msg = CANMessage(can_id=0x123, data=b'\x01\x02')
@@ -252,6 +340,7 @@ can.send(msg)
 # ==================== DEMO OF NEW ADV DEBUG HELPERS (in combined example) ====================
 # Call after enabling debug (as suggested in task); uses top-level + small/zero delay for demo.
 # These exercise the ported helpers; in real use on hw with traffic use higher iterations + delay>0.
+# Combine with fast status / prealloc / filters for full bench diag (debug_can_receive samples even without frames).
 can.enable_debug_recv(True)
 debug_can_receive(can, iterations=2, delay_ms=0)  # top-level style (prints INTF/EFLG/RXB etc)
 debug_dump_registers(can)
@@ -259,10 +348,18 @@ debug_dump_registers(can)
 # can.debug_can_receive(1, 0)
 # can.debug_dump_registers()
 # Turn off when done: can.enable_debug_recv(False)
-# All prior features (IRQ, filters, recovery, ext/RTR, etc) remain 100% functional after these calls.
+# All prior features (IRQ, filters, recovery, ext/RTR, fast status, prealloc, etc) remain 100% functional after these calls.
 
-# Cleanup example (optional): return to promiscuous
+# Cleanup example (proper; use close() or context manager for resource niceties on ESP32).
+# close() resets chip + sets SLEEP (safe/low power), clears recovery state for re-begin.
 can.clear_filters()
-# can.set_normal_mode()  # if you want to change at runtime (recovery always targets begin() mode)
+can.close()
+# Context manager pattern (recommended for scripts; __exit__ calls close()):
+# with MCP2515(spi, cs, int_pin=int_pin, use_irq=True, rx_buffer=rx_buf) as can:
+#     err = can.begin(bitrate=500000, clock=8000000, mode=MODE.LOOPBACK)
+#     if err == ERROR.OK:
+#         can.set_filter(0, 0x123, mask_idx=0)
+#         # ... filter+send+wait+recv+read_status+debug+strerror patterns here ...
+#     # auto close() on block exit (even on exception)
 """
 # End of combined advanced example section. Original basic code at top is untouched.

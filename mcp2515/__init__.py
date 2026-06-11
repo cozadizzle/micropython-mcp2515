@@ -1,8 +1,8 @@
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 from machine import Pin, SPI
 import time
-from .constants import REG, MODE, BITRATE, ERROR, TXB, RXB, RX, INTF, TX, FILTER, EFLG, ERROR_STR, MCP2515Error, BusOffError, WrongBitrateError, InitError, AllTxBusyError, NoMessageError, CMD, STAT, RXSTAT
+from .constants import REG, MODE, BITRATE, ERROR, TXB, RXB, RX, INTF, TX, FILTER, EFLG, ERROR_STR, MCP2515Error, BusOffError, WrongBitrateError, InitError, AllTxBusyError, NoMessageError, CMD, STAT, RXSTAT, CANCTRL
 
 
 class CANMessage:
@@ -42,6 +42,7 @@ class MCP2515:
         # State for re-entrant begin/recover and debug
         self._last_cnf = None
         self._original_mode = None  # mode passed to begin(); used by check_and_recover() to restore desired mode (NORMAL/LISTENONLY/LOOPBACK/etc) instead of hardcoding
+        self._one_shot = False  # one-shot (OSM) state for begin() kwarg + recovery; default False = prior retry behavior (additive only)
         self._debug_recv = False  # set True (or via enable_debug_recv) to dump raw regs in recv() for car diag
 
         # Enhanced error tracking (while keeping *all* prior integer ERROR return values 100% unchanged for compat/speed)
@@ -135,6 +136,8 @@ class MCP2515:
         self.cs.value(1)
         return data[0]
 
+    # Public thin wrappers read_status/rx_status (and their _ privates) per spec for High Priority #1.
+
     def _ret(self, code: int) -> int:
         """Internal helper: record the error code in self.last_error *and* return it.
         Called from *every* path in begin/send/recv/set_* (and clear_filters) that returns an ERROR code.
@@ -151,8 +154,9 @@ class MCP2515:
         self.cs.value(1)
         time.sleep_ms(10)
 
-    def begin(self, bitrate: int = 500000, clock: int = 8000000, mode: int = MODE.NORMAL) -> int:
+    def begin(self, bitrate: int = 500000, clock: int = 8000000, mode: int = MODE.NORMAL, one_shot: bool = False) -> int:
         self._original_mode = mode  # remember for check_and_recover() so it can restore the caller's intended mode (not always NORMAL)
+        self._one_shot = bool(one_shot)  # store for recovery re-apply of OSM bit (additive, defaults preserve prior behavior)
         self.reset()
         self._write_register(REG.CANCTRL, MODE.CONFIG)
 
@@ -175,7 +179,12 @@ class MCP2515:
         # Now delegated to _set_receive_all() (central, also zeros EID mask parts for ext).
         self._set_receive_all()
 
-        self._write_register(REG.CANCTRL, mode)
+        # Write final mode (REQOP bits) + optional OSM (one shot) bit. OSM=0 by default for 100% prior retry behavior.
+        # OSM set here (in/after CONFIG) so transmit attempts are single-shot when requested.
+        ctrl_val = mode
+        if self._one_shot:
+            ctrl_val |= CANCTRL.OSM
+        self._write_register(REG.CANCTRL, ctrl_val)
 
         if self._use_irq:
             # Enable RX0 and RX1 interrupts on the MCP2515 (use same bit defs from INTF for IE).
@@ -185,7 +194,7 @@ class MCP2515:
             self._modify_register(REG.CANINTF, INTF.RX0IF | INTF.RX1IF, 0)
             self._rx_pending = False
 
-        if (self._read_register(REG.CANSTAT) & 0xE0) != mode:
+        if (self._read_register(REG.CANSTAT) & STAT.OPMOD) != mode:
             return self._ret(ERROR.FAILINIT)
         return self._ret(ERROR.OK)
 
@@ -205,12 +214,13 @@ class MCP2515:
         tec = self._read_register(REG.TEC)
         rec = self._read_register(REG.REC)
         # Fast status cmds integrated here (cheap single-byte + read1 each; additive to dict)
+        # (get_status integration per reqs)
         fast_status = self._read_status()
         rx_fast = self._rx_status()
 
         return {
-            "mode": canstat & 0xE0,
-            "last_interrupt": canstat & 0x0E,
+            "mode": canstat & STAT.OPMOD,
+            "last_interrupt": canstat & STAT.ICOD,
             "error_flags": eflg,
             "interrupt_flags": canintf,
             "tec": tec,
@@ -290,6 +300,42 @@ class MCP2515:
         """
         return self._rx_status()
 
+    # ==================== DIRECT ERROR COUNTERS (additive for diagnostics/RE) ====================
+    # These provide cheap direct access to TEC/REC (REG 0x1C/0x1D) without the full richer dict
+    # from get_status(). They complement (do not replace) get_status/print_status which already
+    # surface tec/rec (and were using the same _read_register calls). Safe pre/post begin.
+    def get_tec(self) -> int:
+        """Read Transmit Error Counter (TEC) directly. Returns int 0-255."""
+        return self._read_register(REG.TEC)
+
+    def get_rec(self) -> int:
+        """Read Receive Error Counter (REC) directly. Returns int 0-255."""
+        return self._read_register(REG.REC)
+
+    def get_error_counters(self) -> tuple:
+        """Return (tec, rec) as a tuple. Convenient combined accessor for both counters."""
+        return (self._read_register(REG.TEC), self._read_register(REG.REC))
+
+    # ==================== ABORT TX (additive for bench/RE control of pending transmits) ====================
+    def abort_tx(self, txbn: int = None) -> int:
+        """Request abort of one or all pending transmissions using ABTF (in TXBnCTRL) + safe TXREQ clear.
+        Per MCP2515: writing ABTF requests/ flags abort of that buffer's pending tx; we also clear TXREQ.
+        txbn=None: abort all 3 buffers (TXB0/1/2).
+        txbn=0/1/2: abort specific buffer.
+        Returns ERROR.OK on success, ERROR.INVALID_ARG for bad specific txbn.
+        Safe anytime (pre-begin is no-op harmless; uses existing _modify_register).
+        Does not touch hot paths (send/recv use TXREQ only).
+        """
+        if txbn is None:
+            for i in range(3):
+                # Set ABTF (per task) and clear TXREQ (safe) in one modify: mask both, data=ABTF only.
+                self._modify_register(TXB.CTRL[i], TX.TXREQ | TX.ABTF, TX.ABTF)
+            return self._ret(ERROR.OK)
+        if txbn not in (0, 1, 2):
+            return self._ret(ERROR.INVALID_ARG)
+        self._modify_register(TXB.CTRL[txbn], TX.TXREQ | TX.ABTF, TX.ABTF)
+        return self._ret(ERROR.OK)
+
     def check_and_recover(self) -> bool:
         status = self.get_status()
         if status["bus_off"]:
@@ -316,7 +362,10 @@ class MCP2515:
             self._set_receive_all()
             # Re-apply ORIGINAL mode from begin() (supports LISTENONLY, LOOPBACK, etc; was hardcoded NORMAL before)
             target_mode = self._original_mode
-            self._write_register(REG.CANCTRL, target_mode)
+            ctrl_val = target_mode
+            if getattr(self, '_one_shot', False):
+                ctrl_val |= CANCTRL.OSM
+            self._write_register(REG.CANCTRL, ctrl_val)
 
             if self._use_irq:
                 # Re-enable chip RX interrupts + clear stale + reset flag after recovery reset (same as begin)
@@ -326,8 +375,8 @@ class MCP2515:
 
             time.sleep_ms(50)
             # Re-verify the mode (like begin() does) after recovery using CANSTAT OPMOD mask (0xE0)
-            if (self._read_register(REG.CANSTAT) & 0xE0) != target_mode:
-                print(f"{YELLOW}[MCP2515] Warning: post-recovery mode verify failed (expected {hex(target_mode)}, got {hex(self._read_register(REG.CANSTAT) & 0xE0)}){RESET}")
+            if (self._read_register(REG.CANSTAT) & STAT.OPMOD) != target_mode:
+                print(f"{YELLOW}[MCP2515] Warning: post-recovery mode verify failed (expected {hex(target_mode)}, got {hex(self._read_register(REG.CANSTAT) & STAT.OPMOD)}){RESET}")
             return True
         return False
 
@@ -336,9 +385,11 @@ class MCP2515:
         self.check_and_recover()  # Auto-recover if needed
         # Fast READ STATUS (0xA0) to get all 3 TXREQ bits in ONE SPI txn (vs up to 3 _read_register calls).
         # TXB*REQ masks from STAT allow quick free-buffer scan; behavior identical (just faster poll).
+        # (send integration for fast TXB free check per task reqs)
         fast_status = self._read_status()
+        tx_req_masks = (STAT.TXB0REQ, STAT.TXB1REQ, STAT.TXB2REQ)
         for i in range(3):
-            tx_req_mask = (STAT.TXB0REQ, STAT.TXB1REQ, STAT.TXB2REQ)[i]
+            tx_req_mask = tx_req_masks[i]
             if (fast_status & tx_req_mask) == 0:
                 can_id = msg.can_id
                 if msg.extended:
@@ -408,6 +459,7 @@ class MCP2515:
         # Fast path: use READ STATUS (0xA0) for quick RX pending check (RX0IF/RX1IF in low bits == INTF values).
         # Avoids full register read (cmd+addr) in the hot recv() poll loop. Debug path still reads full
         # CANINTF (and RXBCTRLs) to preserve exact prior debug output + access to other INTF bits.
+        # Integrated per HighPrio#1 (fast for non-debug; additive, no semantics change).
         fast_status = self._read_status()
         if self._debug_recv:
             canintf = self._read_register(REG.CANINTF)
@@ -417,8 +469,11 @@ class MCP2515:
         else:
             canintf = fast_status & (INTF.RX0IF | INTF.RX1IF)
 
+        rx0if = INTF.RX0IF
+        rx1if = INTF.RX1IF
         for i in range(2):
-            if canintf & (INTF.RX0IF if i == 0 else INTF.RX1IF):
+            rxif = rx0if if i == 0 else rx1if
+            if canintf & rxif:
                 # Performance: burst read for the relevant SIDH..D7 registers (contiguous block)
                 # instead of many individual _read_register calls. Single SPI txn (CS low + 0x03 + addr + read(13)).
                 # Covers: SIDH[0],SIDL[1],EID8[2],EID0[3],DLC[4],D0[5]..D7[12]. Reduces latency/allocs in hot recv.
@@ -443,7 +498,7 @@ class MCP2515:
                 dlc = min(dlc, 8)
                 data = buf[5:5 + dlc]  # slice of the (fixed 13B header buf from _read_registers; small unavoidable)
 
-                self._modify_register(REG.CANINTF, (INTF.RX0IF if i == 0 else INTF.RX1IF), 0x00)
+                self._modify_register(REG.CANINTF, rxif, 0x00)
 
                 # Optional pre-alloc path (see __init__ rx_buffer): copy payload into user buffer if large enough.
                 # Uses memoryview slice for .data so the *payload bytes themselves* are not newly allocated
@@ -486,6 +541,7 @@ class MCP2515:
             # or for fallback when use_irq=False (but int_pin was given for future use).
             # Does NOT clear the flags -- recv() is responsible for consuming + clearing.
             # Use fast READ STATUS (0xA0) here for lower-overhead polling in wait loops (RX bits match mask).
+            # (wait_for_rx fast poll integration)
             if self._read_status() & rx_mask:
                 return True
             if timeout_ms is not None:
@@ -504,6 +560,28 @@ class MCP2515:
 
     def set_listenonly_mode(self):
         self.set_mode(MODE.LISTENONLY)
+
+    # ==================== ONE SHOT MODE HELPERS (additive; default off = prior auto-retry behavior) ====================
+    # OSM (One Shot Mode) in CANCTRL bit 3: when enabled, each TX attempt happens only once
+    # (no retry on MLOA/arbitration loss or error). Perfect for advanced bench testing, diagnostics,
+    # and vehicle reverse-engineering where you want explicit control over transmits (e.g. no floods).
+    # - Use begin(..., one_shot=True) at init (stored for recovery).
+    # - Or call these post-begin() (they use efficient _modify_register, update internal state).
+    # - set_normal_tx_mode() is explicit clear (alias to set_one_shot_mode(False)).
+    # - Fully additive: no changes to send(), existing mode setters, recovery (which now re-applies OSM if set), etc.
+    # - CANSTAT verify in begin/recover unaffected (OSM not part of OPMOD 0xE0 mask).
+    def set_one_shot_mode(self, enabled: bool = True):
+        """Set One Shot Mode enabled=True (or False to disable).
+        Updates CANCTRL.OSM via modify + tracks state for any future recovery.
+        """
+        mask = CANCTRL.OSM
+        data = CANCTRL.OSM if enabled else 0
+        self._modify_register(REG.CANCTRL, mask, data)
+        self._one_shot = bool(enabled)
+
+    def set_normal_tx_mode(self):
+        """Disable one-shot (enable normal auto-retry TX). Convenience for set_one_shot_mode(False)."""
+        self.set_one_shot_mode(False)
 
     def enable_debug_recv(self, enabled: bool = True):
         """Public helper to toggle raw recv debug (sets self._debug_recv).
@@ -760,6 +838,7 @@ class MCP2515:
             pass
         self._last_cnf = None
         self._original_mode = None
+        self._one_shot = False
         # _use_irq / _rx_pending / _debug_recv / pin.irq intentionally left as-is (setup in __init__ is for
         # object lifetime; begin() re-arms the *chip* side if _use_irq. This preserves all IRQ/filter/recover
         # re-use scenarios after close()).
